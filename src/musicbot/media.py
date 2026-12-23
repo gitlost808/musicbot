@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -18,7 +19,12 @@ DIRECT_SUFFIXES = (
     ".mp3", ".ogg", ".opus", ".oga", ".flac", ".wav", ".aac", ".m4a", ".mp4", ".webm",
     ".mkv", ".m3u", ".m3u8", ".pls", ".xspf",
 )
-RESOLVE_TIMEOUT_S = 30
+RESOLVE_TIMEOUT_S = 60  # YouTube lookups can take ~15 s
+# Browsers yt-dlp can read cookies from (lets it use your logins, e.g. YouTube's
+# "confirm you're not a bot" check). Cookies are read locally, never copied elsewhere.
+COOKIE_BROWSERS = ("firefox", "chromium", "chrome", "brave", "edge", "opera", "vivaldi")
+
+log = logging.getLogger("musicbot")
 PROBE_TIMEOUT_S = 10
 
 
@@ -74,8 +80,28 @@ def _short_ytdlp_error(stderr: str) -> str:
     return msg if len(msg) <= 160 else msg[:157] + "…"
 
 
-def resolve(item: QueueItem) -> FfmpegInput:
-    """Build the ffmpeg input for an item; page URLs go through yt-dlp. Blocking."""
+def _is_cookie_loading_error(stderr: str) -> bool:
+    """yt-dlp failed reading the browser's cookies (not the site rejecting us)."""
+    msg = _short_ytdlp_error(stderr)
+    return not msg.startswith("[") and "cookie" in stderr.lower()
+
+
+def _ytdlp(url: str, cookies_from_browser: str | None) -> dict:
+    cmd = ["yt-dlp", "--dump-json", "--no-playlist", "--no-warnings", "-f", "bestaudio/best"]
+    if cookies_from_browser:
+        cmd += ["--cookies-from-browser", cookies_from_browser]
+    out = subprocess.run(
+        cmd + [url], check=True, capture_output=True, text=True, timeout=RESOLVE_TIMEOUT_S,
+    ).stdout
+    return json.loads(out)
+
+
+def resolve(item: QueueItem, cookies_from_browser: str | None = None) -> FfmpegInput:
+    """Build the ffmpeg input for an item; page URLs go through yt-dlp. Blocking.
+
+    With `cookies_from_browser` (e.g. "firefox") yt-dlp uses that browser's cookies,
+    falling back to none if they can't be read.
+    """
     if not is_url(item.location):
         if not Path(item.location).is_file():
             raise ResolveError(f"File not found: {item.location}")
@@ -88,20 +114,20 @@ def resolve(item: QueueItem) -> FfmpegInput:
         return FfmpegInput(item.location, label=item.title)
     # A web page (or the server wouldn't say): let yt-dlp find the audio in it.
     try:
-        out = subprocess.run(
-            [
-                "yt-dlp", "--dump-json", "--no-playlist", "--no-warnings",
-                "-f", "bestaudio/best", item.location,
-            ],
-            check=True, capture_output=True, text=True, timeout=RESOLVE_TIMEOUT_S,
-        ).stdout
+        try:
+            info = _ytdlp(item.location, cookies_from_browser)
+        except subprocess.CalledProcessError as e:
+            if not (cookies_from_browser and _is_cookie_loading_error(e.stderr)):
+                raise
+            log.warning("Can't use %s cookies (%s); trying without", cookies_from_browser,
+                        _short_ytdlp_error(e.stderr))
+            info = _ytdlp(item.location, None)
     except subprocess.CalledProcessError as e:
         if "Unsupported URL" in e.stderr:  # not a site yt-dlp knows: let ffmpeg try it
             return FfmpegInput(item.location, label=item.title)
         raise ResolveError(_short_ytdlp_error(e.stderr)) from e
     except subprocess.TimeoutExpired as e:
         raise ResolveError("yt-dlp timed out") from e
-    info = json.loads(out)
     if item.title == item.location and info.get("title"):
         item.title = info["title"]
     return FfmpegInput(info["url"], label=item.title, headers=info.get("http_headers"))
