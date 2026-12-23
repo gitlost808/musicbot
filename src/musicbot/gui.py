@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 from musicbot.appcapture import APP_PREFIX, AppCapture, list_apps
 from musicbot.audio import PulseCapture, create_virtual_sink, list_sources
 from musicbot.certs import ensure_certificate
+from musicbot.chat import ChatControl
 from musicbot.media import COOKIE_BROWSERS, QueueItem, is_url, resolve
 from musicbot.playlist import Playlist
 from musicbot.streamer import DEFAULT_BITRATE_KBPS, ServerConfig, State, Streamer
@@ -32,6 +33,7 @@ class _Bridge(QObject):
     state = Signal(object)
     message = Signal(str)
     playlist = Signal()
+    settings = Signal()  # volume/repeat changed from chat
 
 
 class _LogToWindow(logging.Handler):
@@ -97,6 +99,13 @@ class MainWindow(QMainWindow):
             on_level=self._store_peak,
         )
         self.playlist = Playlist(self.streamer, on_change=self.bridge.playlist.emit)
+        self.bridge.settings.connect(self._sync_settings_from_chat)
+        self.chat = ChatControl(
+            self.streamer, self.playlist, on_settings=self.bridge.settings.emit,
+            # a chat !play mustn't cut off PC audio that's being streamed
+            may_autostart=lambda: not isinstance(self.streamer.current_input, (PulseCapture, AppCapture)),
+        )
+        self._fresh_connection = False
         lib_log = logging.getLogger("musicbot")
         lib_log.setLevel(logging.INFO)
         lib_log.addHandler(_LogToWindow(self.bridge.message.emit))
@@ -127,6 +136,14 @@ class MainWindow(QMainWindow):
             self.bitrate.addItem(f"{kbps} kbit/s", kbps)
         self.bitrate.setToolTip("Upper bound; lowered automatically to fit the server's limit.")
         self.connect_btn = QPushButton(clicked=self._toggle_connection)
+        self.chat_enabled = QCheckBox("Let people control the bot with !commands (send !help)")
+        self.chat_enabled.toggled.connect(self._on_chat_settings)
+        self.chat_admins = QLineEdit(placeholderText="everyone, or registered users: alice, bob")
+        self.chat_admins.setToolTip(
+            "Only these registered Mumble users may control the bot from chat.\n"
+            "Anyone can still use !queue, !now and !help."
+        )
+        self.chat_admins.editingFinished.connect(self._on_chat_settings)
 
         server_form = QFormLayout()
         host_row = QHBoxLayout()
@@ -138,6 +155,8 @@ class MainWindow(QMainWindow):
         server_form.addRow("Password", self.password)
         server_form.addRow("Channel", self.channel)
         server_form.addRow("Bitrate", self.bitrate)
+        server_form.addRow("Chat", self.chat_enabled)
+        server_form.addRow("Allowed", self.chat_admins)
         server_form.addRow(self.connect_btn)
         server_box = QGroupBox("Mumble server")
         server_box.setLayout(server_form)
@@ -265,6 +284,9 @@ class MainWindow(QMainWindow):
         self.bitrate.setCurrentIndex(max(index, 0))
         self._on_volume(self.volume.value())
         self.repeat.setChecked(s.value("repeat", False, bool))
+        self.chat_enabled.setChecked(s.value("chat_enabled", True, bool))
+        self.chat_admins.setText(s.value("chat_admins", "", str))
+        self._on_chat_settings()
         self.cookies.setCurrentIndex(max(self.cookies.findData(s.value("cookies_browser", "firefox", str)), 0))
         self._on_cookies()
         for location in s.value("queue", [], list) or []:
@@ -280,6 +302,8 @@ class MainWindow(QMainWindow):
         s.setValue("bitrate", self.bitrate.currentData())
         s.setValue("repeat", self.repeat.isChecked())
         s.setValue("cookies_browser", self.cookies.currentData())
+        s.setValue("chat_enabled", self.chat_enabled.isChecked())
+        s.setValue("chat_admins", self.chat_admins.text().strip())
         s.setValue("queue", [item.location for item in self.playlist.items])
         if self.source.currentData():
             s.setValue("source", self.source.currentData())
@@ -337,6 +361,7 @@ class MainWindow(QMainWindow):
             self._log(f"Could not create a client certificate: {e}")
             return
         self._save_settings()
+        self._fresh_connection = True
         self.streamer.connect(ServerConfig(
             host=host, port=self.port.value(),
             username=self.username.text().strip() or "musicbot",
@@ -398,6 +423,22 @@ class MainWindow(QMainWindow):
             return
         self.playlist.play(row)
 
+    def _on_chat_settings(self, *_) -> None:
+        self.chat.enabled = self.chat_enabled.isChecked()
+        self.chat.admins = {a.strip() for a in self.chat_admins.text().split(",") if a.strip()}
+        self.chat_admins.setEnabled(self.chat.enabled)
+        if self.streamer.state in (State.CONNECTED, State.STREAMING):
+            self._update_comment()
+
+    def _update_comment(self) -> None:
+        self.streamer.set_comment(
+            f"I play music. Send <b>{self.chat.prefix}help</b>" if self.chat.enabled else ""
+        )
+
+    def _sync_settings_from_chat(self) -> None:
+        self.volume.setValue(round(self.streamer.gain * 100))
+        self.repeat.setChecked(self.playlist.repeat)
+
     def _on_cookies(self, *_) -> None:
         self.playlist.resolver = functools.partial(
             resolve, cookies_from_browser=self.cookies.currentData() or None
@@ -413,6 +454,9 @@ class MainWindow(QMainWindow):
         disconnected = state is State.DISCONNECTED
         if disconnected and self.playlist.playing:
             self.playlist.stop()
+        if state is State.CONNECTED and self._fresh_connection:
+            self._fresh_connection = False
+            self._update_comment()
         for w in (self.host, self.port, self.username, self.password, self.channel, self.bitrate):
             w.setEnabled(disconnected)
         self.connect_btn.setText({

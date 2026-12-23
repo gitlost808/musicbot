@@ -14,6 +14,10 @@ Desktop app: plays audio into a Mumble server as its own bot user:
   URLs, and page URLs (SoundCloud, Bandcamp, … via yt-dlp). Drag and drop files
   or links onto the queue; it plays them in order, with skip and repeat, and is
   remembered between runs.
+- **Chat commands** (optional, on by default): people in the bot's channel can
+  use the same `!play`/`!skip`/`!queue`/… commands as in server mode, optionally
+  limited to listed registered users. While PC audio is being streamed, `!play`
+  only queues, so nobody can cut it off from chat.
 - Volume (0–200 %), a level meter, and a bitrate setting (64–256 kbit/s). The
   bitrate is capped to 70 % of the server's limit, because Murmur silently drops
   audio from clients that send close to the limit.
@@ -129,5 +133,7 @@ second client receives it. Autoban is off because the tests reconnect quickly.
 - No server certificate verification (pymumble doesn't verify; common with
   self-signed Mumble servers).
 - After a reconnect or restart the current track starts again from the beginning.
+- The bot sets its user comment to "Send !help", but on a stock mumble-server
+  the comment didn't show for an unregistered bot in testing (no error either).
 - Audio is sent over the TCP control channel (pymumble has no UDP voice), which
   adds a little latency on lossy links.
