@@ -25,6 +25,7 @@ class Playlist:
         self.items: list[QueueItem] = []
         self.current: int | None = None  # index being played (or resolved)
         self.repeat = False
+        self.resume_index: int | None = None  # what interrupt() stopped, for resume()
         self._input: PcmProcess | None = None
         self._failures = 0  # consecutive items that failed to play
         self._generation = 0  # bumped on every play/stop so stale resolves are dropped
@@ -40,11 +41,40 @@ class Playlist:
             self.items.append(item)
         self.on_change()
 
+    def enqueue(self, item: QueueItem) -> tuple[int, bool]:
+        """Add an item and start it if nothing is playing. Returns (index, started)."""
+        with self._lock:
+            self.items.append(item)
+            index = len(self.items) - 1
+            start = self.current is None
+        if start:
+            self.play(index)
+        else:
+            self.on_change()
+        return index, start
+
+    def interrupt(self) -> None:
+        """Stop because the connection went away, remembering what was playing."""
+        with self._lock:
+            self.resume_index = self.current
+            self._stop_locked()
+        self.on_change()
+
+    def resume(self) -> bool:
+        """Restart what interrupt() stopped. Returns whether anything was resumed."""
+        with self._lock:
+            index, self.resume_index = self.resume_index, None
+        if index is None or index >= len(self.items):
+            return False
+        self.play(index)
+        return True
+
     def remove(self, index: int) -> None:
         with self._lock:
             if not 0 <= index < len(self.items):
                 return
             del self.items[index]
+            self.resume_index = None
             if self.current is not None:
                 if index == self.current:
                     self._stop_locked()
@@ -55,6 +85,7 @@ class Playlist:
     def clear(self) -> None:
         with self._lock:
             self._stop_locked()
+            self.resume_index = None
             self.items.clear()
         self.on_change()
 

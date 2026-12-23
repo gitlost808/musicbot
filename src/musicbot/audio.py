@@ -207,6 +207,8 @@ class FfmpegInput(PcmProcess):
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
         if self.location.startswith(("http://", "https://")):
             cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+            # A playlist from the web must not make ffmpeg read local files (file:, concat:, …)
+            cmd += ["-protocol_whitelist", "http,https,tcp,tls,crypto"]
             if self.headers:
                 cmd += ["-headers", "".join(f"{k}: {v}\r\n" for k, v in self.headers.items())]
         return cmd + [

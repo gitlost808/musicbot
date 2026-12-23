@@ -154,3 +154,26 @@ def test_slow_resolve_is_superseded_by_a_newer_play():
     gate.set()
     time.sleep(0.1)
     assert s.started == ["fast"]  # the stale resolve didn't start "slow"
+
+
+def test_enqueue_starts_only_when_idle():
+    s, p = make()
+    assert p.enqueue(QueueItem("a")) == (0, True)
+    assert wait_for(lambda: s.started == ["a"])
+    assert p.enqueue(QueueItem("b")) == (1, False)
+    time.sleep(0.05)
+    assert s.started == ["a"]
+
+
+def test_interrupt_and_resume_after_reconnect():
+    s, p = make("a", "b")
+    p.play(1)
+    assert wait_for(lambda: s.started == ["b"])
+    s.stop_stream()  # connection dropped: the streamer stopped the input itself
+    s.state = State.DISCONNECTED
+    p.interrupt()
+    assert not p.playing and p.resume_index == 1
+    s.state = State.CONNECTED
+    assert p.resume()
+    assert wait_for(lambda: s.started == ["b", "b"])
+    assert not p.resume()  # only once
