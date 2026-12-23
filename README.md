@@ -118,9 +118,11 @@ second client receives it. Autoban is off because the tests reconnect quickly.
 ## Limitations
 
 - Mono only (what pymumble sends).
-- YouTube currently blocks yt-dlp from many connections ("Sign in to confirm
-  you're not a bot") unless yt-dlp is given browser cookies; the app reports the
-  error and skips the item.
+- YouTube blocks yt-dlp from many connections ("Sign in to confirm you're not
+  a bot") unless it has browser cookies. The desktop app lets yt-dlp read your
+  browser's cookies (Files & URLs tab, default Firefox; `--cookies-from-browser`
+  in the CLI) and falls back to none if they can't be read. Server mode uses no
+  cookies.
 - How a URL is played: a media file extension, or the server answering with an
   audio/stream content type, means ffmpeg plays it directly; anything else (a web
   page) goes through yt-dlp.

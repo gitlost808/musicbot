@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -18,7 +20,7 @@ from PySide6.QtWidgets import (
 from musicbot.appcapture import APP_PREFIX, AppCapture, list_apps
 from musicbot.audio import PulseCapture, create_virtual_sink, list_sources
 from musicbot.certs import ensure_certificate
-from musicbot.media import QueueItem, is_url
+from musicbot.media import COOKIE_BROWSERS, QueueItem, is_url, resolve
 from musicbot.playlist import Playlist
 from musicbot.streamer import DEFAULT_BITRATE_KBPS, ServerConfig, State, Streamer
 
@@ -30,6 +32,17 @@ class _Bridge(QObject):
     state = Signal(object)
     message = Signal(str)
     playlist = Signal()
+
+
+class _LogToWindow(logging.Handler):
+    """Shows library log messages (e.g. yt-dlp cookie fallbacks) in the window's log."""
+
+    def __init__(self, emit) -> None:
+        super().__init__(logging.INFO)
+        self._emit = emit
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self._emit(record.getMessage())
 
 
 class _SourceCombo(QComboBox):
@@ -84,6 +97,9 @@ class MainWindow(QMainWindow):
             on_level=self._store_peak,
         )
         self.playlist = Playlist(self.streamer, on_change=self.bridge.playlist.emit)
+        lib_log = logging.getLogger("musicbot")
+        lib_log.setLevel(logging.INFO)
+        lib_log.addHandler(_LogToWindow(self.bridge.message.emit))
 
         self._build_ui()
         self._load_settings()
@@ -212,10 +228,26 @@ class MainWindow(QMainWindow):
         controls.addWidget(QPushButton("Remove", clicked=self._remove_selected))
         controls.addWidget(QPushButton("Clear", clicked=self.playlist.clear))
 
+        self.cookies = QComboBox()
+        self.cookies.addItem("Off", "")
+        for browser in COOKIE_BROWSERS:
+            self.cookies.addItem(browser.capitalize(), browser)
+        self.cookies.setToolTip(
+            "Lets yt-dlp use your logins from this browser, e.g. to get past YouTube's\n"
+            "\"confirm you're not a bot\". Cookies are read locally and only sent to the\n"
+            "site they belong to. Falls back to no cookies if they can't be read."
+        )
+        self.cookies.currentIndexChanged.connect(self._on_cookies)
+        cookie_row = QHBoxLayout()
+        cookie_row.addWidget(QLabel("Browser cookies for page URLs"))
+        cookie_row.addWidget(self.cookies)
+        cookie_row.addStretch(1)
+
         layout = QVBoxLayout()
         layout.addWidget(self.queue, 1)
         layout.addLayout(add_row)
         layout.addLayout(controls)
+        layout.addLayout(cookie_row)
         tab = QWidget()
         tab.setLayout(layout)
         return tab
@@ -233,6 +265,8 @@ class MainWindow(QMainWindow):
         self.bitrate.setCurrentIndex(max(index, 0))
         self._on_volume(self.volume.value())
         self.repeat.setChecked(s.value("repeat", False, bool))
+        self.cookies.setCurrentIndex(max(self.cookies.findData(s.value("cookies_browser", "firefox", str)), 0))
+        self._on_cookies()
         for location in s.value("queue", [], list) or []:
             self.playlist.add(QueueItem(location))
 
@@ -245,6 +279,7 @@ class MainWindow(QMainWindow):
         s.setValue("volume", self.volume.value())
         s.setValue("bitrate", self.bitrate.currentData())
         s.setValue("repeat", self.repeat.isChecked())
+        s.setValue("cookies_browser", self.cookies.currentData())
         s.setValue("queue", [item.location for item in self.playlist.items])
         if self.source.currentData():
             s.setValue("source", self.source.currentData())
@@ -362,6 +397,11 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Musicbot", "Add files or URLs to the queue first.")
             return
         self.playlist.play(row)
+
+    def _on_cookies(self, *_) -> None:
+        self.playlist.resolver = functools.partial(
+            resolve, cookies_from_browser=self.cookies.currentData() or None
+        )
 
     def _on_volume(self, value: int) -> None:
         self.streamer.gain = value / 100

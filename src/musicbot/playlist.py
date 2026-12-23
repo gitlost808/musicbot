@@ -21,7 +21,7 @@ class Playlist:
     ):
         self.streamer = streamer
         self.on_change = on_change
-        self._resolve = resolver
+        self.resolver = resolver  # replaceable, e.g. to change yt-dlp options
         self.items: list[QueueItem] = []
         self.current: int | None = None  # index being played (or resolved)
         self.repeat = False
@@ -132,7 +132,7 @@ class Playlist:
         if item.location.startswith(("http://", "https://")):
             self.streamer.on_message(f"Opening {item.location}…")
         try:
-            audio, error = self._resolve(item), None
+            audio, error = self.resolver(item), None
         except ResolveError as e:
             audio, error = None, str(e)
         with self._lock:

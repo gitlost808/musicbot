@@ -143,3 +143,54 @@ def test_ytdlp_errors_are_shortened():
     assert _short_ytdlp_error(yt) == "[youtube] abc: Sign in to confirm you\u2019re not a bot. This helps protect our community"
     long = "ERROR: [generic] x: Unable to download webpage: boom (caused by TransportError('...'))"
     assert _short_ytdlp_error(long) == "[generic] x: Unable to download webpage: boom"
+
+
+class FakeYtdlp:
+    """Records yt-dlp calls and answers like it would."""
+
+    def __init__(self, monkeypatch, fail_with_cookies=None):
+        self.calls = []
+        self.fail_with_cookies = fail_with_cookies
+
+        def run(cmd, **kw):
+            self.calls.append(cmd)
+            if "--cookies-from-browser" in cmd and self.fail_with_cookies:
+                raise subprocess.CalledProcessError(1, cmd, "", self.fail_with_cookies)
+            out = '{"url": "https://cdn.example.org/a.webm", "title": "Song", "http_headers": {}}'
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        import musicbot.media as media
+        monkeypatch.setattr(media.subprocess, "run", run)
+        monkeypatch.setattr(media, "probe_is_media", lambda url: False)
+        monkeypatch.setattr(media.shutil, "which", lambda name: "/usr/bin/" + name)
+
+
+PAGE = "https://www.youtube.com/watch?v=abc"
+
+
+def test_cookies_are_passed_to_ytdlp(monkeypatch):
+    fake = FakeYtdlp(monkeypatch)
+    item = QueueItem(PAGE)
+    audio = resolve(item, cookies_from_browser="firefox")
+    assert fake.calls[0][fake.calls[0].index("--cookies-from-browser") + 1] == "firefox"
+    assert audio.location == "https://cdn.example.org/a.webm" and item.title == "Song"
+
+
+def test_unreadable_cookies_fall_back_to_none(monkeypatch):
+    fake = FakeYtdlp(monkeypatch, fail_with_cookies="ERROR: could not find firefox cookies database in '/x'")
+    assert resolve(QueueItem(PAGE), cookies_from_browser="firefox").location.startswith("https://cdn")
+    assert len(fake.calls) == 2 and "--cookies-from-browser" not in fake.calls[1]
+
+
+def test_site_errors_with_cookies_are_not_retried(monkeypatch):
+    fake = FakeYtdlp(monkeypatch, fail_with_cookies=(
+        "ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies"))
+    with pytest.raises(ResolveError, match="Sign in"):
+        resolve(QueueItem(PAGE), cookies_from_browser="firefox")
+    assert len(fake.calls) == 1
+
+
+def test_no_cookies_by_default(monkeypatch):
+    fake = FakeYtdlp(monkeypatch)
+    resolve(QueueItem(PAGE))
+    assert "--cookies-from-browser" not in fake.calls[0]

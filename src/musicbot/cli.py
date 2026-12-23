@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import getpass
 import signal
 import threading
@@ -10,7 +11,7 @@ import threading
 from musicbot.appcapture import APP_PREFIX, AppCapture, list_apps
 from musicbot.audio import PulseCapture, list_sources
 from musicbot.certs import ensure_certificate
-from musicbot.media import QueueItem
+from musicbot.media import QueueItem, resolve
 from musicbot.playlist import Playlist
 from musicbot.streamer import DEFAULT_BITRATE_KBPS, ServerConfig, State, Streamer
 
@@ -26,6 +27,8 @@ def main() -> None:
     what.add_argument("--play", nargs="+", metavar="FILE_OR_URL",
                       help="files, stream URLs or page URLs (via yt-dlp), played in order")
     p.add_argument("--repeat", action="store_true", help="loop the --play list")
+    p.add_argument("--cookies-from-browser", metavar="BROWSER",
+                   help="let yt-dlp use this browser's cookies (e.g. firefox) for page URLs")
     p.add_argument("--password", action="store_true", help="prompt for the server password")
     p.add_argument("--volume", type=float, default=1.0)
     p.add_argument("--bitrate", type=int, default=DEFAULT_BITRATE_KBPS, help="kbit/s")
@@ -71,6 +74,8 @@ def main() -> None:
     streamer.gain = args.volume
     playlist = Playlist(streamer, on_change=on_playlist_change)
     playlist.repeat = args.repeat
+    if args.cookies_from_browser:
+        playlist.resolver = functools.partial(resolve, cookies_from_browser=args.cookies_from_browser)
     for location in args.play or []:
         playlist.add(QueueItem(location))
     signal.signal(signal.SIGINT, lambda *_: streamer.disconnect())
