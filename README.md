@@ -1,6 +1,9 @@
 # musicbot
 
-A small desktop app that plays audio into a Mumble server as its own bot user:
+A Mumble music bot. Run it as a **desktop app** on your PC, or **headless on a
+server**, where people control it from Mumble chat.
+
+Desktop app: plays audio into a Mumble server as its own bot user:
 
 - **PC audio**: any PipeWire/PulseAudio source: a mic or line-in, your whole
   desktop output, or a dedicated **Musicbot** virtual output that you route single
@@ -27,7 +30,7 @@ optional; without it only files and direct stream URLs play.
 
 ```sh
 python -m venv --system-site-packages .venv   # reuses the distro's PySide6/numpy if installed
-.venv/bin/pip install -e .
+.venv/bin/pip install -e '.[gui]'             # just `.` for CLI/server only
 .venv/bin/musicbot                            # GUI
 .venv/bin/musicbot-cli --list                 # headless: list sources
 .venv/bin/musicbot-cli HOST --channel Music --source alsa_output.….monitor
@@ -36,6 +39,65 @@ python -m venv --system-site-packages .venv   # reuses the distro's PySide6/nump
 
 pymumble is pinned to an upstream git commit: its last PyPI release (1.6.1)
 doesn't run on Python ≥ 3.12.
+
+## Server mode
+
+`musicbot-server` stays connected (reconnecting with backoff), plays files and
+URLs, and takes commands in its channel or by private message:
+
+```text
+!play <url or search>   queue a URL or a library file (plays now if idle)
+!play                   start / resume the queue
+!skip  !stop  !clear  !remove <n>
+!queue  !now  !search <words>
+!volume [0–200]  !repeat [on|off]  !help
+```
+
+The queue, current track, volume and repeat setting are saved in the data
+directory and resumed after a restart or reconnect. Searches match all words
+against paths under the music library.
+
+### Docker
+
+```sh
+docker build -t musicbot .
+docker run -d --name musicbot --restart unless-stopped \
+  -v musicbot-data:/data -v /srv/music:/music:ro \
+  -e MUSICBOT_HOST=mumble.example.org -e MUSICBOT_CHANNEL=Music \
+  -e MUSICBOT_PASSWORD=… -e MUSICBOT_ADMINS=alice,bob \
+  musicbot
+```
+
+| Variable | Default | |
+|---|---|---|
+| `MUSICBOT_HOST` | – (required) | Mumble server |
+| `MUSICBOT_PORT` | 64738 | |
+| `MUSICBOT_USER` | musicbot | bot's user name |
+| `MUSICBOT_PASSWORD` | – | server password (environment only, never a flag) |
+| `MUSICBOT_CHANNEL` | root | channel name or `Parent/Child` path |
+| `MUSICBOT_BITRATE` | 128 | kbit/s, capped below the server limit |
+| `MUSICBOT_LIBRARY` | /music in Docker | directory `!play`/`!search` look in |
+| `MUSICBOT_DATA_DIR` | /data in Docker | client certificate + saved queue |
+| `MUSICBOT_ADMINS` | everyone | registered user names allowed to control it |
+| `MUSICBOT_ALLOW_PRIVATE_URLS` | off | allow URLs on local/private networks |
+| `MUSICBOT_PREFIX` | `!` | command prefix |
+
+Each also exists as a flag (`musicbot-server --help`). Rebuild the image now and
+then: yt-dlp is installed at its latest version and needs updates as sites change.
+
+### Security
+
+- With `MUSICBOT_ADMINS` set, only **registered** users with those names may
+  control the bot; anyone can still use `!queue`, `!now`, `!search`, `!help`.
+  Without it, anyone who can message the bot controls it.
+- URLs that resolve to loopback/private/link-local addresses are refused, so
+  chat users can't make the bot fetch services on its own host or network. ffmpeg
+  is limited to network protocols for URLs, so a web playlist can't make it read
+  local files. A public server that redirects to a private address isn't caught.
+- `!play` with words only searches the library; chat users can't name arbitrary
+  file paths.
+- The bot keeps its certificate in the data volume, so you can register it on the
+  Mumble server and grant it rights by ACL.
 
 ## Tests
 
@@ -63,5 +125,6 @@ second client receives it. Autoban is off because the tests reconnect quickly.
   page) goes through yt-dlp.
 - No server certificate verification (pymumble doesn't verify; common with
   self-signed Mumble servers).
+- After a reconnect or restart the current track starts again from the beginning.
 - Audio is sent over the TCP control channel (pymumble has no UDP voice), which
   adds a little latency on lossy links.

@@ -341,6 +341,8 @@ class MainWindow(QMainWindow):
 
     def _on_state(self, state: State) -> None:
         disconnected = state is State.DISCONNECTED
+        if disconnected and self.playlist.playing:
+            self.playlist.stop()
         for w in (self.host, self.port, self.username, self.password, self.channel, self.bitrate):
             w.setEnabled(disconnected)
         self.connect_btn.setText({

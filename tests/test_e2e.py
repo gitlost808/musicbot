@@ -6,6 +6,7 @@ Run with a server listening, e.g.:
 """
 
 import functools
+import json
 import http.server
 import os
 import subprocess
@@ -170,3 +171,42 @@ def test_playlist_plays_file_then_url_and_finishes(listener, media_dir):
     finally:
         streamer.disconnect()
         server.shutdown()
+
+
+def test_server_bot_obeys_chat_commands(tmp_path, media_dir):
+    from pymumble_py3.constants import PYMUMBLE_CLBK_TEXTMESSAGERECEIVED
+
+    from musicbot.commands import message_text
+    from musicbot.server import Bot, BotOptions
+
+    library = tmp_path / "music"
+    library.mkdir()
+    (media_dir / "a.flac").rename(library / "Test Tone.flac")
+    bot = Bot(
+        ServerConfig(host=HOST, port=PORT, username="musicbot-server"),
+        BotOptions(data_dir=tmp_path / "data", library=library),
+    )
+    runner = threading.Thread(target=bot.run)
+    runner.start()
+
+    user = pymumble.Mumble(HOST, "dj", port=PORT, reconnect=False)
+    user.set_receive_sound(True)
+    replies, audio = [], []
+    user.callbacks.set_callback(PYMUMBLE_CLBK_TEXTMESSAGERECEIVED, lambda m: replies.append(message_text(m.message)))
+    user.callbacks.set_callback(PYMUMBLE_CLBK_SOUNDRECEIVED, lambda u, c: audio.append(c.pcm))
+    user.start()
+    user.is_ready()
+    try:
+        assert _wait(lambda: bot.streamer.state is State.CONNECTED)
+        user.my_channel().send_text_message("!play test tone")
+        assert _wait(lambda: any(r.startswith("Playing Test Tone") for r in replies)), replies
+        assert _wait(lambda: len(audio) > 30), len(audio)
+        user.my_channel().send_text_message("!queue")
+        assert _wait(lambda: any(r.startswith("Queue:") for r in replies)), replies
+    finally:
+        bot.stop()
+        runner.join(timeout=10)
+        user.stop()
+    assert not runner.is_alive()
+    saved = json.loads((tmp_path / "data" / "state.json").read_text())
+    assert [e["title"] for e in saved["queue"]] == ["Test Tone"]

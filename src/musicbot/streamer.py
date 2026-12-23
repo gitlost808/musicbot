@@ -10,6 +10,7 @@ from typing import Callable
 import pymumble_py3 as pymumble
 from pymumble_py3.constants import (
     PYMUMBLE_AUDIO_PER_PACKET,
+    PYMUMBLE_CLBK_TEXTMESSAGERECEIVED,
     PYMUMBLE_CONN_STATE_CONNECTED,
 )
 from pymumble_py3.soundoutput import SoundOutput
@@ -43,6 +44,15 @@ class ServerConfig:
     keyfile: str | None = None
     tokens: list[str] = field(default_factory=list)
     bitrate_kbps: int = DEFAULT_BITRATE_KBPS  # total outgoing, incl. protocol overhead
+
+
+@dataclass(frozen=True)
+class ChatMessage:
+    sender: str
+    session: int
+    registered: bool  # sender has a registered account (name can't be spoofed)
+    private: bool  # sent to the bot directly rather than to its channel
+    html: str
 
 
 def choose_bandwidth(wanted_kbps: int, server_max_bps: int | None) -> int:
@@ -101,6 +111,8 @@ class Streamer:
         self.on_level = on_level
         # Called as on_ended(input, error) when an input runs out by itself (not on stop).
         self.on_ended: Callable[[PcmProcess, str | None], None] = lambda i, e: None
+        # Called (on pymumble's thread; don't block) for chat sent to the bot or its channel.
+        self.on_chat: Callable[[ChatMessage], None] = lambda m: None
         self.gain = 1.0
         self._state = State.DISCONNECTED
         self._client: _SendOnlyClient | None = None
@@ -129,6 +141,9 @@ class Streamer:
         client.set_application_string("musicbot")
         client.set_codec_profile("audio")
         client.on_exit = lambda err, c=client: self._on_client_exit(c, err)
+        client.callbacks.set_callback(
+            PYMUMBLE_CLBK_TEXTMESSAGERECEIVED, lambda m, c=client: self._on_text(c, m)
+        )
         self._client = client
         self._set_state(State.CONNECTING)
         self.on_message(f"Connecting to {cfg.host}:{cfg.port} as {cfg.username}…")
@@ -165,6 +180,47 @@ class Streamer:
             self.on_message(f"Joined channel {path}")
         except Exception:  # noqa: BLE001 - pymumble raises several error types here
             self.on_message(f"Channel {path!r} not found; staying in the root channel")
+
+    def _on_text(self, client: _SendOnlyClient, message) -> None:
+        user = client.users.get(message.actor)
+        if user is None:  # server messages have no actor
+            return
+        self.on_chat(ChatMessage(
+            sender=user.get("name", "?"), session=message.actor,
+            registered="user_id" in user,
+            private=bool(message.session) and not message.channel_id and not message.tree_id,
+            html=message.message,
+        ))
+
+    def reply(self, to: ChatMessage, html: str) -> None:
+        """Answer privately if `to` was private, else in the bot's channel."""
+        if to.private:
+            self.send_private(to.session, html)
+        else:
+            self.say(html)
+
+    def say(self, html: str) -> None:
+        client = self._client
+        if client and self._state in (State.CONNECTED, State.STREAMING):
+            try:
+                client.my_channel().send_text_message(html)
+            except Exception as e:  # noqa: BLE001 - e.g. message too long
+                self.on_message(f"Could not send chat message: {e}")
+
+    def send_private(self, session: int, html: str) -> None:
+        client = self._client
+        user = client.users.get(session) if client else None
+        if user is not None:
+            try:
+                user.send_text_message(html)
+            except Exception as e:  # noqa: BLE001
+                self.on_message(f"Could not send chat message: {e}")
+
+    def set_comment(self, html: str) -> None:
+        """Set the bot's user comment (shown in its profile in Mumble)."""
+        client = self._client
+        if client and client.users.myself:
+            client.users.myself.comment(html)
 
     def _on_client_exit(self, client: _SendOnlyClient, error: str | None) -> None:
         with self._lock:
