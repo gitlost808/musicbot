@@ -41,12 +41,12 @@ class Playlist:
             self.items.append(item)
         self.on_change()
 
-    def enqueue(self, item: QueueItem) -> tuple[int, bool]:
-        """Add an item and start it if nothing is playing. Returns (index, started)."""
+    def enqueue(self, item: QueueItem, autostart: bool = True) -> tuple[int, bool]:
+        """Add an item; start it if nothing is playing (and autostart). Returns (index, started)."""
         with self._lock:
             self.items.append(item)
             index = len(self.items) - 1
-            start = self.current is None
+            start = autostart and self.current is None
         if start:
             self.play(index)
         else:

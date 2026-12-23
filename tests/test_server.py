@@ -26,52 +26,52 @@ def make_bot(tmp_path, library=None, **kw):
 
 def test_play_from_library_and_queue_listing(tmp_path, library):
     bot = make_bot(tmp_path, library)
-    reply = bot.handle("play", "queen", chat())
+    reply = bot.chat.handle("play", "queen", chat())
     assert reply.startswith("Playing Queen/Bohemian Rhapsody") and "1 more matches" in reply
     # not connected in this test, so playback stops again; the next play queues/starts
-    assert bot.handle("play", "ga ga", chat()).endswith("Queen/Radio Ga Ga")
-    listing = bot.handle("queue", "", chat())
+    assert bot.chat.handle("play", "ga ga", chat()).endswith("Queen/Radio Ga Ga")
+    listing = bot.chat.handle("queue", "", chat())
     assert "1. Queen/Bohemian Rhapsody" in listing and "2. Queen/Radio Ga Ga" in listing
 
 
 def test_play_refuses_private_urls_unless_allowed(tmp_path):
     bot = make_bot(tmp_path)
-    assert bot.handle("play", "http://127.0.0.1:8200/", chat()).startswith("Refused")
+    assert bot.chat.handle("play", "http://127.0.0.1:8200/", chat()).startswith("Refused")
     assert bot.playlist.items == []
     bot = make_bot(tmp_path, allow_private_urls=True)
-    assert "127.0.0.1" in bot.handle("play", "http://127.0.0.1:8200/", chat())
+    assert "127.0.0.1" in bot.chat.handle("play", "http://127.0.0.1:8200/", chat())
     assert len(bot.playlist.items) == 1
 
 
 def test_non_url_without_library(tmp_path):
-    assert "no music library" in make_bot(tmp_path).handle("play", "something", chat())
+    assert "no music library" in make_bot(tmp_path).chat.handle("play", "something", chat())
 
 
 def test_admins_gate_control_but_not_reading(tmp_path, library):
     bot = make_bot(tmp_path, library, admins={"alice"})
-    assert bot.handle("play", "queen", chat("mallory")).startswith("Sorry")
-    assert bot.handle("play", "queen", chat("alice", registered=False)).startswith("Sorry")  # spoofed name
-    assert bot.handle("play", "queen", chat("alice")).startswith("Playing")
-    assert bot.handle("queue", "", chat("mallory")).startswith("Queue")
+    assert bot.chat.handle("play", "queen", chat("mallory")).startswith("Sorry")
+    assert bot.chat.handle("play", "queen", chat("alice", registered=False)).startswith("Sorry")  # spoofed name
+    assert bot.chat.handle("play", "queen", chat("alice")).startswith("Playing")
+    assert bot.chat.handle("queue", "", chat("mallory")).startswith("Queue")
 
 
 def test_volume_repeat_remove_and_unknown(tmp_path, library):
     bot = make_bot(tmp_path, library)
-    assert bot.handle("volume", "500", chat()) == "Volume 200%"
-    assert bot.handle("volume", "abc", chat()).startswith("Usage")
-    assert bot.handle("repeat", "", chat()) == "Repeat on"
-    assert bot.handle("repeat", "off", chat()) == "Repeat off"
-    bot.handle("play", "rhapsody", chat())
-    assert bot.handle("remove", "2", chat()) == "No such entry."
-    assert bot.handle("remove", "1", chat()).startswith("Removed")
-    assert bot.handle("dance", "", chat()).startswith("Unknown command")
+    assert bot.chat.handle("volume", "500", chat()) == "Volume 200%"
+    assert bot.chat.handle("volume", "abc", chat()).startswith("Usage")
+    assert bot.chat.handle("repeat", "", chat()) == "Repeat on"
+    assert bot.chat.handle("repeat", "off", chat()) == "Repeat off"
+    bot.chat.handle("play", "rhapsody", chat())
+    assert bot.chat.handle("remove", "2", chat()) == "No such entry."
+    assert bot.chat.handle("remove", "1", chat()).startswith("Removed")
+    assert bot.chat.handle("dance", "", chat()).startswith("Unknown command")
 
 
 def test_state_survives_restart(tmp_path, library):
     bot = make_bot(tmp_path, library)
-    bot.handle("play", "rhapsody", chat())
-    bot.handle("play", "ga ga", chat())
-    bot.handle("volume", "80", chat())
+    bot.chat.handle("play", "rhapsody", chat())
+    bot.chat.handle("play", "ga ga", chat())
+    bot.chat.handle("volume", "80", chat())
     bot.playlist.resume_index = 1
     bot._save()
     data = json.loads((tmp_path / "data" / "state.json").read_text())
