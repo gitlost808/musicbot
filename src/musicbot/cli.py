@@ -7,6 +7,7 @@ import getpass
 import signal
 import threading
 
+from musicbot.appcapture import APP_PREFIX, AppCapture, list_apps
 from musicbot.audio import PulseCapture, list_sources
 from musicbot.certs import ensure_certificate
 from musicbot.media import QueueItem
@@ -21,7 +22,7 @@ def main() -> None:
     p.add_argument("--user", default="musicbot")
     p.add_argument("--channel", default="")
     what = p.add_mutually_exclusive_group()
-    what.add_argument("--source", help="PulseAudio/PipeWire source name (see --list)")
+    what.add_argument("--source", help="source name or app:NAME for one application (see --list)")
     what.add_argument("--play", nargs="+", metavar="FILE_OR_URL",
                       help="files, stream URLs or page URLs (via yt-dlp), played in order")
     p.add_argument("--repeat", action="store_true", help="loop the --play list")
@@ -32,6 +33,8 @@ def main() -> None:
     args = p.parse_args()
 
     if args.list or not args.host:
+        for app in list_apps():
+            print(f"{app.source_name}\t{app.label}")
         for s in list_sources():
             print(f"{s.name}\t{s.label}")
         return
@@ -51,7 +54,10 @@ def main() -> None:
         if state is State.CONNECTED and not started.is_set():
             started.set()
             if args.source:
-                streamer.start_stream(PulseCapture(args.source))
+                streamer.start_stream(
+                    AppCapture(args.source[len(APP_PREFIX):]) if args.source.startswith(APP_PREFIX)
+                    else PulseCapture(args.source)
+                )
             else:
                 playlist.play(0)
         elif state is State.DISCONNECTED:
