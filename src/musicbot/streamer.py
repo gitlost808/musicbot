@@ -14,7 +14,7 @@ from pymumble_py3.constants import (
 )
 from pymumble_py3.soundoutput import SoundOutput
 
-from musicbot.audio import Capture, SilenceGate, apply_gain
+from musicbot.audio import Pacer, PcmProcess, SilenceGate, apply_gain
 
 CONNECT_TIMEOUT_S = 15
 # Drop queued audio beyond this to keep latency bounded if capture outpaces sending.
@@ -83,7 +83,7 @@ class _SendOnlyClient(pymumble.Mumble):
 
 
 class Streamer:
-    """Owns one Mumble connection and at most one capture feeding it.
+    """Owns one Mumble connection and at most one audio input feeding it.
 
     Callbacks run on background threads; GUI code must marshal them itself.
     `connect()` must be called from a long-lived thread (e.g. the GUI thread):
@@ -95,16 +95,16 @@ class Streamer:
         on_state: Callable[[State], None] = lambda s: None,
         on_message: Callable[[str], None] = lambda m: None,
         on_level: Callable[[float], None] = lambda p: None,
-        capture_factory: Callable[[str], Capture] = Capture,
     ):
         self.on_state = on_state
         self.on_message = on_message
         self.on_level = on_level
-        self._capture_factory = capture_factory
+        # Called as on_ended(input, error) when an input runs out by itself (not on stop).
+        self.on_ended: Callable[[PcmProcess, str | None], None] = lambda i, e: None
         self.gain = 1.0
         self._state = State.DISCONNECTED
         self._client: _SendOnlyClient | None = None
-        self._capture: Capture | None = None
+        self._input: PcmProcess | None = None
         self._pump: threading.Thread | None = None
         self._lock = threading.Lock()
 
@@ -171,14 +171,14 @@ class Streamer:
             if client is not self._client:
                 return
             self._client = None
-        self._stop_capture()
+        self._stop_input()
         self.on_message(f"Disconnected: {error}" if error else "Disconnected")
         self._set_state(State.DISCONNECTED)
 
     def disconnect(self) -> None:
         with self._lock:
             client, self._client = self._client, None
-        self._stop_capture()
+        self._stop_input()
         if client:
             try:
                 client.stop()
@@ -189,35 +189,42 @@ class Streamer:
 
     # --- streaming ------------------------------------------------------
 
-    def start_stream(self, source_name: str) -> None:
-        if self._state is not State.CONNECTED:
+    def start_stream(self, audio: PcmProcess) -> None:
+        """Start sending `audio`, replacing whatever is playing."""
+        if self._state not in (State.CONNECTED, State.STREAMING):
             raise RuntimeError("connect first")
-        capture = self._capture_factory(source_name)
-        capture.start()
-        self._capture = capture
-        self._pump = threading.Thread(target=self._pump_audio, args=(capture,), daemon=True)
+        self._stop_input()
+        audio.start()
+        self._input = audio
+        self._pump = threading.Thread(target=self._pump_audio, args=(audio,), daemon=True)
         self._pump.start()
-        self.on_message(f"Streaming {source_name}")
+        self.on_message(f"Playing {audio.label}")
         self._set_state(State.STREAMING)
 
+    @property
+    def current_input(self) -> PcmProcess | None:
+        return self._input
+
     def stop_stream(self) -> None:
-        self._stop_capture()
+        self._stop_input()
         if self._client and self._state is State.STREAMING:
-            self.on_message("Stream stopped")
             self._set_state(State.CONNECTED)
 
-    def _stop_capture(self) -> None:
-        capture, self._capture = self._capture, None
-        if capture:
-            capture.stop()
+    def _stop_input(self) -> None:
+        audio, self._input = self._input, None
+        if audio:
+            audio.stop()
         self.on_level(0.0)
 
-    def _pump_audio(self, capture: Capture) -> None:
+    def _pump_audio(self, audio: PcmProcess) -> None:
         gate = SilenceGate()
-        for frame in capture.frames():
+        pacer = Pacer() if audio.needs_pacing else None
+        for frame in audio.frames():
             client = self._client
-            if capture is not self._capture or client is None:
+            if audio is not self._input or client is None:
                 return
+            if pacer:
+                pacer.wait()
             frame, peak = apply_gain(frame, self.gain)
             self.on_level(peak)
             if not gate.should_send(peak):
@@ -226,6 +233,9 @@ class Streamer:
             if out.get_buffer_size() > MAX_BUFFER_S:
                 out.clear_buffer()
             out.add_sound(frame)
-        if capture is self._capture:  # parec ended on its own
-            self.on_message(f"Audio capture ended: {capture.error() or 'source closed'}")
+        if audio is self._input:  # ran out by itself
+            error = audio.error()
+            if error:
+                self.on_message(f"{audio.label}: {error}")
             self.stop_stream()
+            self.on_ended(audio, error)
