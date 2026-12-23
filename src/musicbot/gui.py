@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from musicbot.appcapture import APP_PREFIX, AppCapture, list_apps
 from musicbot.audio import PulseCapture, create_virtual_sink, list_sources
 from musicbot.certs import ensure_certificate
 from musicbot.media import QueueItem, is_url
@@ -29,6 +30,15 @@ class _Bridge(QObject):
     state = Signal(object)
     message = Signal(str)
     playlist = Signal()
+
+
+class _SourceCombo(QComboBox):
+    """Refreshes its entries each time it opens, so newly playing apps show up."""
+    about_to_open = Signal()
+
+    def showPopup(self) -> None:
+        self.about_to_open.emit()
+        super().showPopup()
 
 
 class _QueueList(QListWidget):
@@ -83,6 +93,9 @@ class MainWindow(QMainWindow):
 
         self._meter_timer = QTimer(self, interval=50, timeout=self._update_meter)
         self._meter_timer.start()
+        self._reported_link_error: str | None = None
+        self._link_timer = QTimer(self, interval=1000, timeout=self._check_link_error)
+        self._link_timer.start()
 
     # --- layout ---------------------------------------------------------
 
@@ -150,7 +163,9 @@ class MainWindow(QMainWindow):
         self.resize(560, 820)
 
     def _build_pc_tab(self) -> QWidget:
-        self.source = QComboBox()
+        self.source = _SourceCombo()
+        self.source.about_to_open.connect(lambda: self.refresh_sources())
+        self.source.setToolTip("Apps (only their sound), your outputs (everything you hear) or inputs.")
         self.source.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         refresh_btn = QPushButton("Refresh", clicked=lambda: self.refresh_sources())
         sink_btn = QPushButton("Create “Musicbot” output", clicked=self._create_sink)
@@ -240,10 +255,22 @@ class MainWindow(QMainWindow):
         wanted = select or self.source.currentData() or self.settings.value("source", "", str)
         self.source.clear()
         try:
+            apps = list_apps()
+        except (OSError, subprocess.CalledProcessError, ValueError) as e:
+            self._log(f"Could not list applications (is pw-dump installed?): {e}")
+            apps = []
+        for app in apps:
+            self.source.addItem(app.label, app.source_name)
+        if wanted.startswith(APP_PREFIX) and self.source.findData(wanted) < 0:
+            # keep a remembered app selectable while it isn't playing
+            self.source.addItem(f"{wanted[len(APP_PREFIX):]}  [app, not playing]", wanted)
+        if self.source.count():
+            self.source.insertSeparator(self.source.count())
+        try:
             sources = list_sources()
         except (OSError, subprocess.CalledProcessError) as e:
             self._log(f"Could not list audio sources (is pactl installed?): {e}")
-            return
+            sources = []
         for src in sources:
             self.source.addItem(src.label, src.name)
             self.source.setItemData(self.source.count() - 1, src.name, Qt.ItemDataRole.ToolTipRole)
@@ -283,7 +310,7 @@ class MainWindow(QMainWindow):
         ))
 
     def _toggle_pc_audio(self) -> None:
-        if isinstance(self.streamer.current_input, PulseCapture):
+        if isinstance(self.streamer.current_input, (PulseCapture, AppCapture)):
             self.streamer.stop_stream()
             return
         name = self.source.currentData()
@@ -293,9 +320,12 @@ class MainWindow(QMainWindow):
         self._save_settings()
         self.playlist.stop()
         try:
-            self.streamer.start_stream(PulseCapture(name, label=self.source.currentText()))
+            if name.startswith(APP_PREFIX):
+                self.streamer.start_stream(AppCapture(name[len(APP_PREFIX):]))
+            else:
+                self.streamer.start_stream(PulseCapture(name, label=self.source.currentText()))
         except OSError as e:
-            self._log(f"Could not start capture (is parec installed?): {e}")
+            self._log(f"Could not start capture (are parec and pw-record installed?): {e}")
 
     def _add_locations(self, locations: list[str]) -> None:
         for location in locations:
@@ -354,7 +384,7 @@ class MainWindow(QMainWindow):
 
     def _update_controls(self) -> None:
         connected = self.streamer.state in (State.CONNECTED, State.STREAMING)
-        pc_live = isinstance(self.streamer.current_input, PulseCapture)
+        pc_live = isinstance(self.streamer.current_input, (PulseCapture, AppCapture))
         self.pc_btn.setEnabled(connected)
         self.pc_btn.setText("Stop PC audio" if pc_live else "Stream PC audio")
         self.play_btn.setEnabled(connected)
@@ -377,6 +407,13 @@ class MainWindow(QMainWindow):
         if 0 <= selected < self.queue.count():
             self.queue.setCurrentRow(selected)
         self._update_controls()
+
+    def _check_link_error(self) -> None:
+        audio = self.streamer.current_input
+        error = audio.link_error if isinstance(audio, AppCapture) else None
+        if error and error != self._reported_link_error:
+            self._log(f"Could not connect to {audio.app_name}: {error}")
+        self._reported_link_error = error
 
     def _log(self, text: str) -> None:
         self.log.appendPlainText(text)

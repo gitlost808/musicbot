@@ -5,10 +5,11 @@ server**, where people control it from Mumble chat.
 
 Desktop app: plays audio into a Mumble server as its own bot user:
 
-- **PC audio**: any PipeWire/PulseAudio source: a mic or line-in, your whole
-  desktop output, or a dedicated **Musicbot** virtual output that you route single
-  apps into (button in the app, then move the app's playback to "Musicbot" in
-  pavucontrol, qpwgraph or similar).
+- **PC audio**: a single **application** (e.g. Firefox: all its tabs, including
+  ones that start playing later; you keep hearing it as usual), any
+  PipeWire/PulseAudio source (a mic or line-in, or everything you hear via an
+  output's monitor), or a **Musicbot** virtual output you route apps into
+  (button in the app, then move the app's playback to "Musicbot" in pavucontrol).
 - **Files & URLs**: a play queue of local files, internet radio / direct stream
   URLs, and page URLs (SoundCloud, Bandcamp, … via yt-dlp). Drag and drop files
   or links onto the queue; it plays them in order, with skip and repeat, and is
@@ -23,7 +24,7 @@ Desktop app: plays audio into a Mumble server as its own bot user:
 ## Requirements
 
 Linux with PipeWire (pipewire-pulse) or PulseAudio, `pactl` and `parec`
-(libpulse), `ffmpeg`, `openssl`, libopus, and Python ≥ 3.11. `yt-dlp` is
+(libpulse), `pw-dump`/`pw-record`/`pw-link` for app capture (PipeWire only), `ffmpeg`, `openssl`, libopus, and Python ≥ 3.11. `yt-dlp` is
 optional; without it only files and direct stream URLs play.
 
 ## Install & run
@@ -33,7 +34,7 @@ python -m venv --system-site-packages .venv   # reuses the distro's PySide6/nump
 .venv/bin/pip install -e '.[gui]'             # just `.` for CLI/server only
 .venv/bin/musicbot                            # GUI
 .venv/bin/musicbot-cli --list                 # headless: list sources
-.venv/bin/musicbot-cli HOST --channel Music --source alsa_output.….monitor
+.venv/bin/musicbot-cli HOST --channel Music --source app:Firefox
 .venv/bin/musicbot-cli HOST --play ~/Music/*.flac https://ice1.somafm.com/groovesalad-128-mp3
 ```
 
