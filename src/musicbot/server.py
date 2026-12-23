@@ -129,14 +129,14 @@ class Bot:
         if self._loading:
             return
         p = self.playlist
-        current = p.current if p.current is not None else p.resume_index
-        data = {
-            "queue": [{"location": i.location, "title": i.title} for i in p.items],
-            "current": current,
-            "repeat": p.repeat,
-            "volume": round(self.streamer.gain * 100),
-        }
-        with self._save_lock:
+        with self._save_lock:  # snapshot under the lock, or an older snapshot could be written last
+            current = p.current if p.current is not None else p.resume_index
+            data = {
+                "queue": [{"location": i.location, "title": i.title} for i in p.items],
+                "current": current,
+                "repeat": p.repeat,
+                "volume": round(self.streamer.gain * 100),
+            }
             self.opts.data_dir.mkdir(parents=True, exist_ok=True)
             tmp = self._state_file.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, indent=1))
