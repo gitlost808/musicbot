@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "musicbot"
+version = "0.1.0"
+description = "Desktop app that streams a local PipeWire/PulseAudio source to a Mumble server"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    # The PyPI release (1.6.1) uses ssl.wrap_socket, removed in Python 3.12.
+    "pymumble @ git+https://github.com/azlux/pymumble.git@8755c7d41b8f1f91402a6218c413121b64bdce33",
+    "numpy",
+    "PySide6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+musicbot = "musicbot.gui:main"
+musicbot-cli = "musicbot.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
