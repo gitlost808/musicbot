@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import Iterator
 
@@ -104,22 +105,44 @@ class SilenceGate:
         return False
 
 
-class Capture:
-    """Reads mono 48 kHz s16le PCM from a source via `parec`, one frame at a time."""
+class Pacer:
+    """Throttles a faster-than-real-time producer (ffmpeg decoding a file) to real time.
 
-    def __init__(self, source_name: str):
-        self.source_name = source_name
+    Allows `lead_s` of audio to queue ahead; after a stall (slow network) it
+    resynchronises instead of bursting to catch up.
+    """
+
+    def __init__(self, lead_s: float = 0.1, clock=time.monotonic, sleep=time.sleep):
+        self.lead_s = lead_s
+        self._clock, self._sleep = clock, sleep
+        self._due: float | None = None
+
+    def wait(self) -> None:
+        now = self._clock()
+        if self._due is None or now - self._due > 1.0:
+            self._due = now
+        ahead = self._due - now - self.lead_s
+        if ahead > 0:
+            self._sleep(ahead)
+        self._due += FRAME_MS / 1000
+
+
+class PcmProcess:
+    """A subprocess writing mono 48 kHz s16le PCM to stdout, read one frame at a time."""
+
+    needs_pacing = False  # True if the process produces audio faster than real time
+
+    def __init__(self, label: str):
+        self.label = label
         self._proc: subprocess.Popen[bytes] | None = None
         self._stopping = False
 
+    def command(self) -> list[str]:
+        raise NotImplementedError
+
     def start(self) -> None:
         self._proc = subprocess.Popen(
-            [
-                "parec", f"--device={self.source_name}",
-                "--format=s16le", f"--rate={SAMPLE_RATE}", "--channels=1",
-                "--raw", f"--latency-msec={FRAME_MS}",
-                "--client-name=musicbot", "--stream-name=Mumble stream",
-            ],
+            self.command(), stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
 
@@ -132,19 +155,60 @@ class Capture:
             yield frame
 
     def error(self) -> str | None:
-        """parec's stderr if it exited abnormally."""
-        if self._stopping:
+        """The process's stderr if it exited abnormally (not after stop())."""
+        if self._stopping or not self._proc:
             return None
-        if self._proc and self._proc.poll() not in (None, 0) and self._proc.stderr:
-            return self._proc.stderr.read().decode(errors="replace").strip() or "parec failed"
+        try:
+            code = self._proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            return None
+        if code != 0 and self._proc.stderr:
+            err = self._proc.stderr.read().decode(errors="replace").strip()
+            return err.splitlines()[-1] if err else f"{self.command()[0]} exited with {code}"
         return None
 
     def stop(self) -> None:
-        if self._stopping:
-            return None
+        self._stopping = True
         if self._proc and self._proc.poll() is None:
             self._proc.terminate()
             try:
                 self._proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
+
+
+class PulseCapture(PcmProcess):
+    """Live capture from a PulseAudio/PipeWire source (mic, line-in or output monitor)."""
+
+    def __init__(self, source_name: str, label: str | None = None):
+        super().__init__(label or source_name)
+        self.source_name = source_name
+
+    def command(self) -> list[str]:
+        return [
+            "parec", f"--device={self.source_name}",
+            "--format=s16le", f"--rate={SAMPLE_RATE}", "--channels=1",
+            "--raw", f"--latency-msec={FRAME_MS}",
+            "--client-name=musicbot", "--stream-name=Mumble stream",
+        ]
+
+
+class FfmpegInput(PcmProcess):
+    """Decodes a file or a direct media/stream URL with ffmpeg."""
+
+    needs_pacing = True
+
+    def __init__(self, location: str, label: str | None = None, headers: dict[str, str] | None = None):
+        super().__init__(label or location)
+        self.location = location
+        self.headers = headers or {}
+
+    def command(self) -> list[str]:
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
+        if self.location.startswith(("http://", "https://")):
+            cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+            if self.headers:
+                cmd += ["-headers", "".join(f"{k}: {v}\r\n" for k, v in self.headers.items())]
+        return cmd + [
+            "-i", self.location, "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "pipe:1",
+        ]

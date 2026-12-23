@@ -1,20 +1,24 @@
-"""Qt window: server settings, source picker, volume, level meter, start/stop."""
+"""Qt window: server settings, PC audio or a queue of files/URLs, volume, level meter."""
 
 from __future__ import annotations
 
 import subprocess
 import sys
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QFont
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QSlider, QSpinBox, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSlider,
+    QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from musicbot.audio import create_virtual_sink, list_sources
+from musicbot.audio import PulseCapture, create_virtual_sink, list_sources
 from musicbot.certs import ensure_certificate
+from musicbot.media import QueueItem, is_url
+from musicbot.playlist import Playlist
 from musicbot.streamer import DEFAULT_BITRATE_KBPS, ServerConfig, State, Streamer
 
 BITRATES_KBPS = (64, 96, 128, 192, 256)
@@ -24,6 +28,32 @@ class _Bridge(QObject):
     """Moves Streamer callbacks from worker threads onto the Qt thread."""
     state = Signal(object)
     message = Signal(str)
+    playlist = Signal()
+
+
+class _QueueList(QListWidget):
+    """Queue view that accepts files and links dropped from other apps."""
+    dropped = Signal(list)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+
+    def dragEnterEvent(self, e: QDragEnterEvent) -> None:
+        if e.mimeData().hasUrls() or e.mimeData().hasText():
+            e.acceptProposedAction()
+
+    dragMoveEvent = dragEnterEvent
+
+    def dropEvent(self, e: QDropEvent) -> None:
+        md = e.mimeData()
+        if md.hasUrls():
+            locations = [u.toLocalFile() if u.isLocalFile() else u.toString() for u in md.urls()]
+        else:
+            locations = md.text().split()
+        self.dropped.emit([loc for loc in locations if loc])
+        e.acceptProposedAction()
 
 
 class MainWindow(QMainWindow):
@@ -37,14 +67,17 @@ class MainWindow(QMainWindow):
         self.bridge = _Bridge()
         self.bridge.state.connect(self._on_state)
         self.bridge.message.connect(self._log)
+        self.bridge.playlist.connect(self._refresh_queue)
         self.streamer = Streamer(
             on_state=self.bridge.state.emit,
             on_message=self.bridge.message.emit,
             on_level=self._store_peak,
         )
+        self.playlist = Playlist(self.streamer, on_change=self.bridge.playlist.emit)
 
         self._build_ui()
         self._load_settings()
+        self._refresh_queue()
         self.refresh_sources()
         self._on_state(State.DISCONNECTED)
 
@@ -80,6 +113,43 @@ class MainWindow(QMainWindow):
         server_box = QGroupBox("Mumble server")
         server_box.setLayout(server_form)
 
+        tabs = QTabWidget()
+        tabs.addTab(self._build_pc_tab(), "PC audio")
+        tabs.addTab(self._build_queue_tab(), "Files && URLs")
+
+        self.volume = QSlider(Qt.Orientation.Horizontal, minimum=0, maximum=200, value=100)
+        self.volume_label = QLabel()
+        self.volume.valueChanged.connect(self._on_volume)
+        volume_row = QHBoxLayout()
+        volume_row.addWidget(self.volume, 1)
+        volume_row.addWidget(self.volume_label)
+
+        self.meter = QProgressBar(minimum=0, maximum=1000, textVisible=False)
+        self.meter.setFixedHeight(12)
+        self.now_playing = QLabel()
+        self.now_playing.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+        audio_form = QFormLayout()
+        audio_form.addRow(tabs)
+        audio_form.addRow("Volume", volume_row)
+        audio_form.addRow("Level", self.meter)
+        audio_form.addRow("Playing", self.now_playing)
+        audio_box = QGroupBox("Audio")
+        audio_box.setLayout(audio_form)
+
+        self.log = QPlainTextEdit(readOnly=True)
+        self.log.setMaximumBlockCount(500)
+
+        layout = QVBoxLayout()
+        layout.addWidget(server_box)
+        layout.addWidget(audio_box, 3)
+        layout.addWidget(self.log, 1)
+        central = QWidget()
+        central.setLayout(layout)
+        self.setCentralWidget(central)
+        self.resize(560, 820)
+
+    def _build_pc_tab(self) -> QWidget:
         self.source = QComboBox()
         self.source.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         refresh_btn = QPushButton("Refresh", clicked=lambda: self.refresh_sources())
@@ -91,38 +161,49 @@ class MainWindow(QMainWindow):
         source_row = QHBoxLayout()
         source_row.addWidget(self.source, 1)
         source_row.addWidget(refresh_btn)
+        self.pc_btn = QPushButton(clicked=self._toggle_pc_audio)
 
-        self.volume = QSlider(Qt.Orientation.Horizontal, minimum=0, maximum=200, value=100)
-        self.volume_label = QLabel()
-        self.volume.valueChanged.connect(self._on_volume)
-        volume_row = QHBoxLayout()
-        volume_row.addWidget(self.volume, 1)
-        volume_row.addWidget(self.volume_label)
+        form = QFormLayout()
+        form.addRow("Source", source_row)
+        form.addRow("", sink_btn)
+        form.addRow(self.pc_btn)
+        tab = QWidget()
+        tab.setLayout(form)
+        return tab
 
-        self.meter = QProgressBar(minimum=0, maximum=1000, textVisible=False)
-        self.meter.setFixedHeight(12)
-        self.stream_btn = QPushButton(clicked=self._toggle_stream)
+    def _build_queue_tab(self) -> QWidget:
+        self.queue = _QueueList()
+        self.queue.setToolTip("Drop files or links here. Double-click to play.")
+        self.queue.dropped.connect(self._add_locations)
+        self.queue.itemDoubleClicked.connect(lambda item: self._play(self.queue.row(item)))
 
-        audio_form = QFormLayout()
-        audio_form.addRow("Source", source_row)
-        audio_form.addRow("", sink_btn)
-        audio_form.addRow("Volume", volume_row)
-        audio_form.addRow("Level", self.meter)
-        audio_form.addRow(self.stream_btn)
-        audio_box = QGroupBox("Audio")
-        audio_box.setLayout(audio_form)
+        self.url = QLineEdit(placeholderText="Stream or page URL (radio, YouTube, SoundCloud…)")
+        self.url.returnPressed.connect(self._add_url)
+        add_row = QHBoxLayout()
+        add_row.addWidget(QPushButton("Add files…", clicked=self._add_files))
+        add_row.addWidget(self.url, 1)
+        add_row.addWidget(QPushButton("Add URL", clicked=self._add_url))
 
-        self.log = QPlainTextEdit(readOnly=True)
-        self.log.setMaximumBlockCount(500)
+        self.play_btn = QPushButton("Play", clicked=lambda: self._play(None))
+        self.skip_btn = QPushButton("Skip", clicked=self.playlist.next)
+        self.stop_btn = QPushButton("Stop", clicked=self.playlist.stop)
+        self.repeat = QCheckBox("Repeat")
+        self.repeat.toggled.connect(lambda on: setattr(self.playlist, "repeat", on))
+        controls = QHBoxLayout()
+        for w in (self.play_btn, self.skip_btn, self.stop_btn):
+            controls.addWidget(w)
+        controls.addWidget(self.repeat)
+        controls.addStretch(1)
+        controls.addWidget(QPushButton("Remove", clicked=self._remove_selected))
+        controls.addWidget(QPushButton("Clear", clicked=self.playlist.clear))
 
         layout = QVBoxLayout()
-        layout.addWidget(server_box)
-        layout.addWidget(audio_box)
-        layout.addWidget(self.log, 1)
-        central = QWidget()
-        central.setLayout(layout)
-        self.setCentralWidget(central)
-        self.resize(520, 600)
+        layout.addWidget(self.queue, 1)
+        layout.addLayout(add_row)
+        layout.addLayout(controls)
+        tab = QWidget()
+        tab.setLayout(layout)
+        return tab
 
     # --- settings -------------------------------------------------------
 
@@ -136,6 +217,9 @@ class MainWindow(QMainWindow):
         index = self.bitrate.findData(s.value("bitrate", DEFAULT_BITRATE_KBPS, int))
         self.bitrate.setCurrentIndex(max(index, 0))
         self._on_volume(self.volume.value())
+        self.repeat.setChecked(s.value("repeat", False, bool))
+        for location in s.value("queue", [], list) or []:
+            self.playlist.add(QueueItem(location))
 
     def _save_settings(self) -> None:
         s = self.settings
@@ -145,6 +229,8 @@ class MainWindow(QMainWindow):
         s.setValue("channel", self.channel.text().strip())
         s.setValue("volume", self.volume.value())
         s.setValue("bitrate", self.bitrate.currentData())
+        s.setValue("repeat", self.repeat.isChecked())
+        s.setValue("queue", [item.location for item in self.playlist.items])
         if self.source.currentData():
             s.setValue("source", self.source.currentData())
 
@@ -196,8 +282,8 @@ class MainWindow(QMainWindow):
             certfile=str(cert), keyfile=str(key), bitrate_kbps=self.bitrate.currentData(),
         ))
 
-    def _toggle_stream(self) -> None:
-        if self.streamer.state is State.STREAMING:
+    def _toggle_pc_audio(self) -> None:
+        if isinstance(self.streamer.current_input, PulseCapture):
             self.streamer.stop_stream()
             return
         name = self.source.currentData()
@@ -205,10 +291,47 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Musicbot", "Pick an audio source.")
             return
         self._save_settings()
+        self.playlist.stop()
         try:
-            self.streamer.start_stream(name)
+            self.streamer.start_stream(PulseCapture(name, label=self.source.currentText()))
         except OSError as e:
             self._log(f"Could not start capture (is parec installed?): {e}")
+
+    def _add_locations(self, locations: list[str]) -> None:
+        for location in locations:
+            self.playlist.add(QueueItem(location))
+
+    def _add_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Add audio files", self.settings.value("last_dir", "", str),
+            "Audio (*.mp3 *.flac *.ogg *.opus *.wav *.m4a *.aac *.wma *.mka *.webm *.mp4 *.mkv);;All files (*)",
+        )
+        if files:
+            self.settings.setValue("last_dir", str(Path(files[0]).parent))
+            self._add_locations(files)
+
+    def _add_url(self) -> None:
+        url = self.url.text().strip()
+        if not is_url(url):
+            QMessageBox.warning(self, "Musicbot", "Enter an http(s) URL.")
+            return
+        self.playlist.add(QueueItem(url))
+        self.url.clear()
+
+    def _remove_selected(self) -> None:
+        row = self.queue.currentRow()
+        if row >= 0:
+            self.playlist.remove(row)
+
+    def _play(self, row: int | None) -> None:
+        if row is None:
+            row = self.queue.currentRow()
+            if row < 0:
+                row = 0
+        if not self.playlist.items:
+            QMessageBox.information(self, "Musicbot", "Add files or URLs to the queue first.")
+            return
+        self.playlist.play(row)
 
     def _on_volume(self, value: int) -> None:
         self.streamer.gain = value / 100
@@ -224,9 +347,34 @@ class MainWindow(QMainWindow):
             State.DISCONNECTED: "Connect",
             State.CONNECTING: "Cancel",
         }.get(state, "Disconnect"))
-        self.stream_btn.setEnabled(state in (State.CONNECTED, State.STREAMING))
-        self.stream_btn.setText("Stop streaming" if state is State.STREAMING else "Start streaming")
         self.statusBar().showMessage(state.value.capitalize())
+        self._update_controls()
+
+    def _update_controls(self) -> None:
+        connected = self.streamer.state in (State.CONNECTED, State.STREAMING)
+        pc_live = isinstance(self.streamer.current_input, PulseCapture)
+        self.pc_btn.setEnabled(connected)
+        self.pc_btn.setText("Stop PC audio" if pc_live else "Stream PC audio")
+        self.play_btn.setEnabled(connected)
+        self.skip_btn.setEnabled(self.playlist.playing)
+        self.stop_btn.setEnabled(self.playlist.playing)
+        audio = self.streamer.current_input
+        self.now_playing.setText(audio.label if audio else "—")
+
+    def _refresh_queue(self) -> None:
+        selected = self.queue.currentRow()
+        self.queue.clear()
+        for i, item in enumerate(self.playlist.items):
+            row = QListWidgetItem(("▶ " if i == self.playlist.current else "") + item.title)
+            row.setToolTip(item.location)
+            if i == self.playlist.current:
+                font = QFont(row.font())
+                font.setBold(True)
+                row.setFont(font)
+            self.queue.addItem(row)
+        if 0 <= selected < self.queue.count():
+            self.queue.setCurrentRow(selected)
+        self._update_controls()
 
     def _log(self, text: str) -> None:
         self.log.appendPlainText(text)
@@ -241,6 +389,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._save_settings()
+        self.playlist.stop()
         self.streamer.disconnect()
         super().closeEvent(event)
 
